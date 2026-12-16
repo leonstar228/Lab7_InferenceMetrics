@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Aggregator/Aggregator.vcxproj" Id="e13bb348-4ebf-4620-8c61-09155cbf12f2" />
+  <Project Path="Client/Client.vcxproj" Id="d685f7cb-a7c1-4836-be2a-63952667b344" />
+  <Project Path="MetricsServer/MetricsServer.vcxproj" Id="aba7f87f-ea5e-4578-9610-b724016b06e7" />
+</Solution>
