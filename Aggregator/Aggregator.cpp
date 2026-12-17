@@ -1,3 +1,5 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -7,168 +9,185 @@
 #include <unordered_set>
 #include <chrono>
 #include <iomanip>
-#include <windows.h>
+#include <ctime>
+#include <cstdio>
+#include <algorithm>
+
+constexpr size_t MAX_OBSERVATIONS = 10000;
 
 struct ModelStats {
-    long long total = 0;
-    long long ok = 0;
-    long long err = 0;
-    long long sumOkMs = 0;
-    long long sumOkTokens = 0;
+    long long total = 0, ok = 0, err = 0, sumOkMs = 0, sumOkTokens = 0;
 };
 
 std::string current_timestamp() {
     using namespace std::chrono;
     auto now = system_clock::now();
     auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
-    std::time_t t = system_clock::to_time_t(now);
-    std::tm tm_buf{};
-    localtime_s(&tm_buf, &t);
-
-    std::ostringstream oss;
-    oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S")
-        << "." << std::setfill('0') << std::setw(3) << ms.count();
-    return oss.str();
+    auto t = system_clock::to_time_t(now);
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    std::ostringstream out;
+    out << std::put_time(&tm, "%Y-%m-%d %H:%M:%S") << "." << std::setfill('0')
+        << std::setw(3) << ms.count();
+    return out.str();
 }
 
-std::vector<std::string> split(const std::string& s, char delim = ';') {
+std::string csv(const std::string& s) {
+    if (s.find_first_of(",\"\r\n") == std::string::npos) return s;
+    std::string result = "\"";
+    for (char c : s) { if (c == '"') result += '"'; result += c; }
+    return result + "\"";
+}
+
+std::vector<std::string> split(const std::string& s) {
     std::vector<std::string> parts;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, delim)) {
-        parts.push_back(item);
+    size_t start = 0;
+    for (;;) {
+        size_t end = s.find(';', start);
+        parts.push_back(s.substr(start, end - start));
+        if (end == std::string::npos) return parts;
+        start = end + 1;
     }
-    if (!s.empty() && s.back() == delim) {
-        parts.push_back("");
-    }
-    return parts;
 }
 
-void save_final_csv(const std::unordered_map<std::string, ModelStats>& statsMap) {
-    std::ofstream out("inference_metrics.csv", std::ios::out | std::ios::trunc);
-    if (!out.is_open()) return;
-
-    out << "model,total,ok,err,mean_ms,tokens\n";
-    for (const auto& modelName : { "M1", "M2" }) {
-        auto it = statsMap.find(modelName);
-        if (it == statsMap.end() || it->second.total == 0) {
-            out << modelName << ",0,0,0,NA,0\n";
-        }
-        else {
-            const auto& st = it->second;
-            std::string meanStr = (st.ok > 0) ? std::to_string(st.sumOkMs / st.ok) : "NA";
-            out << modelName << "," << st.total << "," << st.ok << ","
-                << st.err << "," << meanStr << "," << st.sumOkTokens << "\n";
-        }
+bool parse_number(const std::string& s, int& n) {
+    if (s.empty()) return false;
+    n = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        n = n * 10 + (c - '0');
+        if (n > 100000) return false;
     }
-    out.flush();
+    return true;
+}
+
+std::string mean(const ModelStats& st) {
+    return st.ok ? std::to_string(st.sumOkMs / st.ok) : "NA";
+}
+
+// Запис у тимчасовий файл: за помилки старий CSV не замінюється.
+bool save_final_csv(const std::unordered_map<std::string, ModelStats>& stats) {
+    const char* tmp = "inference_metrics.csv.tmp";
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return false;
+    out << "model,total,ok,err,mean_ms,tokens\n";
+    for (const auto& model : { "M1", "M2" }) {
+        const auto& st = stats.at(model);
+        out << model << ',' << st.total << ',' << st.ok << ',' << st.err << ','
+            << mean(st) << ',' << st.sumOkTokens << '\n';
+    }
+    out.close();
+    if (!out || !MoveFileExA(tmp, "inference_metrics.csv", MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp);
+        return false;
+    }
+    return true;
 }
 
 int main() {
-    // Вимикаємо синхронізацію зі stdio для швидшої роботи з pipe
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
-
     DWORD myPid = GetCurrentProcessId();
-    std::ofstream logFile("aggregator_journal.csv", std::ios::out | std::ios::trunc);
-    if (logFile.is_open()) {
-        logFile << "time,pid,role,client_id,id_or_event,operation,result\n";
-        logFile.flush();
+    std::ofstream logFile("aggregator_journal.csv", std::ios::trunc);
+    logFile << "time,pid,role,client_id,id_or_event,operation,result\n";
+    logFile.flush();
+    if (!logFile) {
+        std::cerr << "[AGGREGATOR] Cannot create journal\n";
+        return 1;
     }
 
-    auto write_log = [&](const std::string& objId, const std::string& op, const std::string& res) {
-        if (logFile.is_open()) {
-            logFile << current_timestamp() << "," << myPid << ",AGGREGATOR,-,"
-                << objId << "," << op << "," << res << "\n";
-            logFile.flush();
-        }
+    auto log = [&](const std::string& id, const std::string& op, const std::string& result) {
+        logFile << current_timestamp() << ',' << myPid << ",AGGREGATOR,-,"
+            << csv(id) << ',' << csv(op) << ',' << csv(result) << '\n';
+        logFile.flush();
+        if (!logFile) std::cerr << "[AGGREGATOR] Journal write failed\n";
+        return bool(logFile);
         };
-
-    std::unordered_set<std::string> seenEventIds;
-    std::unordered_map<std::string, ModelStats> stats;
-    stats["M1"] = ModelStats{};
-    stats["M2"] = ModelStats{};
+    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, ModelStats> stats{ {"M1", {}}, {"M2", {}} };
+    if (!save_final_csv(stats)) {
+        std::cerr << "[AGGREGATOR] Cannot create inference_metrics.csv\n";
+        return 1;
+    }
 
     std::string line;
-    // Читаємо команди від сервера доти, доки сервер не закриє канал (EOF)
     while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() > 511 || std::any_of(line.begin(), line.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
+            std::cout << "ACK;ERR;BAD_CMD" << std::endl;
+            continue;
         }
-        if (line.empty()) continue;
-
-        auto parts = split(line, ';');
-
-        // 1. CMD;PROBE;<token>
-        if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "PROBE") {
-            std::cout << "ACK;PROBE;" << parts[2] << std::endl; // std::endl робить обов'язковий flush!
-            write_log("-", "PROBE", "OK");
+        auto parts = split(line);
+        if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "PROBE" && !parts[2].empty()) {
+            if (!log(parts[2], "PROBE", "OK")) {
+                std::cout << "ACK;ERR;HELPER_ERROR" << std::endl;
+            }
+            else {
+                std::cout << "ACK;PROBE;" << parts[2] << std::endl;
+            }
         }
-        // 2. CMD;OBS;<event_id>;<model>;<ms>;<tokens>;<status>
         else if (parts.size() == 7 && parts[0] == "CMD" && parts[1] == "OBS") {
-            const std::string& eventId = parts[2];
-            const std::string& model = parts[3];
-            int ms = std::stoi(parts[4]);
-            int tokens = std::stoi(parts[5]);
-            const std::string& status = parts[6];
-
-            if (seenEventIds.count(eventId)) {
+            const auto& id = parts[2];
+            const auto& model = parts[3];
+            int ms = 0, tokens = 0;
+            const auto& status = parts[6];
+            if (id.empty() || !stats.count(model) || !parse_number(parts[4], ms) || ms < 1 ||
+                !parse_number(parts[5], tokens) || (status != "OK" && status != "ERR")) {
+                log(id, "OBS", "ERR;BAD_REQUEST");
+                std::cout << "ACK;OBS;ERR;BAD_REQUEST" << std::endl;
+                continue;
+            }
+            if (seen.count(id)) {
+                log(id, "OBS", "ERR;DUPLICATE");
                 std::cout << "ACK;OBS;ERR;DUPLICATE" << std::endl;
-                write_log(eventId, "OBS", "ERR;DUPLICATE");
+                continue;
+            }
+            if (seen.size() >= MAX_OBSERVATIONS) {
+                log(id, "OBS", "ERR;BUSY");
+                std::cout << "ACK;OBS;ERR;BUSY" << std::endl;
                 continue;
             }
 
-            seenEventIds.insert(eventId);
-            auto& st = stats[model];
-            st.total++;
-
-            bool isSlow = false;
+            // Лише Aggregator змінює статистику. Не підтверджуємо зміни,
+            // якщо підсумковий файл не вдалося записати.
+            auto next = stats;
+            auto& st = next.at(model);
+            ++st.total;
+            bool slow = status == "OK" && ms >= 300;
             if (status == "OK") {
-                st.ok++;
+                ++st.ok;
                 st.sumOkMs += ms;
                 st.sumOkTokens += tokens;
-                if (ms >= 300) {
-                    isSlow = true;
-                }
             }
             else {
-                st.err++;
+                ++st.err;
             }
-
-            // Оновлюємо підсумковий CSV після кожної зміни
-            save_final_csv(stats);
-
-            if (isSlow) {
-                std::cout << "ACK;OBS;OK;SLOW" << std::endl;
-                write_log(eventId, "OBS", "OK;SLOW");
+            if (!save_final_csv(next)) {
+                log(id, "OBS", "ERR;HELPER_ERROR");
+                std::cout << "ACK;OBS;ERR;HELPER_ERROR" << std::endl;
+                continue;
             }
-            else {
-                std::cout << "ACK;OBS;OK;NORMAL" << std::endl;
-                write_log(eventId, "OBS", "OK;NORMAL");
-            }
+            stats.swap(next);
+            seen.insert(id);
+            // Якщо журнал відмовив після запису CSV, результат може бути
+            // вже застосований. Завершуємо помічника, щоб не підтвердити його.
+            if (!log(id, "OBS", slow ? "OK;SLOW" : "OK;NORMAL")) return 1;
+            if (slow && !log(id, "SLOW", model + ";" + std::to_string(ms))) return 1;
+            std::cout << "ACK;OBS;OK;" << (slow ? "SLOW" : "NORMAL") << std::endl;
         }
-        // 3. CMD;STATS;<model>
-        else if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "STATS") {
-            const std::string& model = parts[2];
-            const auto& st = stats[model];
-            std::string meanStr = (st.ok > 0) ? std::to_string(st.sumOkMs / st.ok) : "NA";
-
-            std::ostringstream res;
-            res << "ACK;STATS;total=" << st.total
-                << ",ok=" << st.ok
-                << ",err=" << st.err
-                << ",mean_ms=" << meanStr
-                << ",tokens=" << st.sumOkTokens;
-
-            std::cout << res.str() << std::endl;
-            write_log(model, "STATS", "OK");
+        else if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "STATS" && stats.count(parts[2])) {
+            const auto& st = stats.at(parts[2]);
+            if (!log(parts[2], "STATS", "OK")) return 1;
+            std::cout << "ACK;STATS;total=" << st.total << ",ok=" << st.ok
+                << ",err=" << st.err << ",mean_ms=" << mean(st)
+                << ",tokens=" << st.sumOkTokens << std::endl;
         }
         else {
+            log("-", "INVALID_CMD", "ERR;BAD_REQUEST");
             std::cout << "ACK;ERR;BAD_CMD" << std::endl;
         }
+        if (!std::cout) return 1;
     }
-
-    save_final_csv(stats);
-    write_log("-", "SHUTDOWN", "SAVED_CSV");
-    return 0;
+    log("-", "SHUTDOWN", "SAVED_CSV");
+    return std::cin.eof() ? 0 : 1;
 }
