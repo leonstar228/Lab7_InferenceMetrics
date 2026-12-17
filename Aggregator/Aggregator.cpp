@@ -71,7 +71,7 @@ bool save_final_csv(const std::unordered_map<std::string, ModelStats>& stats) {
     std::ofstream out(tmp, std::ios::trunc);
     if (!out) return false;
     out << "model,total,ok,err,mean_ms,tokens\n";
-    for (const auto& model : { "M1", "M2" }) {
+    for (const auto& model : {"M1", "M2"}) {
         const auto& st = stats.at(model);
         out << model << ',' << st.total << ',' << st.ok << ',' << st.err << ','
             << mean(st) << ',' << st.sumOkTokens << '\n';
@@ -102,9 +102,9 @@ int main() {
         logFile.flush();
         if (!logFile) std::cerr << "[AGGREGATOR] Journal write failed\n";
         return bool(logFile);
-        };
+    };
     std::unordered_set<std::string> seen;
-    std::unordered_map<std::string, ModelStats> stats{ {"M1", {}}, {"M2", {}} };
+    std::unordered_map<std::string, ModelStats> stats{{"M1", {}}, {"M2", {}}};
     if (!save_final_csv(stats)) {
         std::cerr << "[AGGREGATOR] Cannot create inference_metrics.csv\n";
         return 1;
@@ -121,12 +121,10 @@ int main() {
         if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "PROBE" && !parts[2].empty()) {
             if (!log(parts[2], "PROBE", "OK")) {
                 std::cout << "ACK;ERR;HELPER_ERROR" << std::endl;
-            }
-            else {
+            } else {
                 std::cout << "ACK;PROBE;" << parts[2] << std::endl;
             }
-        }
-        else if (parts.size() == 7 && parts[0] == "CMD" && parts[1] == "OBS") {
+        } else if (parts.size() == 7 && parts[0] == "CMD" && parts[1] == "OBS") {
             const auto& id = parts[2];
             const auto& model = parts[3];
             int ms = 0, tokens = 0;
@@ -158,8 +156,7 @@ int main() {
                 ++st.ok;
                 st.sumOkMs += ms;
                 st.sumOkTokens += tokens;
-            }
-            else {
+            } else {
                 ++st.err;
             }
             if (!save_final_csv(next)) {
@@ -174,15 +171,13 @@ int main() {
             if (!log(id, "OBS", slow ? "OK;SLOW" : "OK;NORMAL")) return 1;
             if (slow && !log(id, "SLOW", model + ";" + std::to_string(ms))) return 1;
             std::cout << "ACK;OBS;OK;" << (slow ? "SLOW" : "NORMAL") << std::endl;
-        }
-        else if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "STATS" && stats.count(parts[2])) {
+        } else if (parts.size() == 3 && parts[0] == "CMD" && parts[1] == "STATS" && stats.count(parts[2])) {
             const auto& st = stats.at(parts[2]);
             if (!log(parts[2], "STATS", "OK")) return 1;
             std::cout << "ACK;STATS;total=" << st.total << ",ok=" << st.ok
                 << ",err=" << st.err << ",mean_ms=" << mean(st)
                 << ",tokens=" << st.sumOkTokens << std::endl;
-        }
-        else {
+        } else {
             log("-", "INVALID_CMD", "ERR;BAD_REQUEST");
             std::cout << "ACK;ERR;BAD_CMD" << std::endl;
         }
